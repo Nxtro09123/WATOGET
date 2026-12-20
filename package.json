@@ -1,0 +1,10 @@
+{
+  "name": "watoget",
+  "version": "0.1.0",
+  "private": true,
+  "description": "WATOGET: watch parties, live rooms and community",
+  "main": "server/server.js",
+  "scripts": { "start": "node server/server.js", "check": "node --check server/server.js" },
+  "engines": { "node": ">=18" },
+  "dependencies": { "express": "^4.19.2", "jsonwebtoken": "^9.0.2", "socket.io": "^4.7.5" }
+}
