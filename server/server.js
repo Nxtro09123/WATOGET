@@ -70,12 +70,33 @@ app.post("/api/private/:code/join",auth,(req,res)=>{const r=priv.get(req.params.
 // ===== v7 (UNTESTED): scheduled TMDB catalog with caching + rate limiting. Needs TMDB_KEY (free key at themoviedb.org). =====
 // Serves real posters, overviews, genres, release dates, languages, official trailers and watch-provider availability (JustWatch data via TMDB; show TMDB attribution).
 const REGION=process.env.REGION||"US",IMG="https://image.tmdb.org/t/p/",cat={ts:0,items:[],upcoming:[]},sleep=ms=>new Promise(r=>setTimeout(r,ms));
-const tmdb=p=>fetch(`https://api.themoviedb.org/3${p}${p.includes("?")?"&":"?"}api_key=${process.env.TMDB_KEY}`).then(r=>r.ok?r.json():Promise.reject(r.status));
+/* Phase 0: resilient catalog. A failing list, detail, trailer or provider call no longer discards the whole catalog. */
+const tkey=()=>(process.env.TMDB_KEY||"").trim();
+// A v3 API key is sent as ?api_key=; a v4 "API Read Access Token" (long JWT) is sent as a Bearer header. Both work.
+const tmdb=async(p,tries=3)=>{const k=tkey(),v4=k.length>40,url=`https://api.themoviedb.org/3${p}${v4?"":(p.includes("?")?"&":"?")+"api_key="+encodeURIComponent(k)}`,headers=v4?{Authorization:"Bearer "+k,accept:"application/json"}:{accept:"application/json"};
+ for(let i=1;;i++){let r;try{r=await fetch(url,{headers,signal:AbortSignal.timeout(8000)})}catch(e){if(i>=tries)throw e;await sleep(500*i);continue}
+  if(r.ok)return r.json();
+  if((r.status===429||r.status>=500)&&i<tries){const ra=+(r.headers&&r.headers.get("retry-after"))||0;await sleep(Math.max(ra*1000,500*i));continue}
+  throw new Error("TMDB "+r.status+" "+p)}};
+const lite=(x,c)=>({id:x.id,t:x.title||x.name||"",c,g:"",d:(x.overview||"").slice(0,240),poster:x.poster_path?IMG+"w342"+x.poster_path:null,backdrop:x.backdrop_path?IMG+"w780"+x.backdrop_path:null,rel:x.release_date||x.first_air_date||"",langs:[],trailer:undefined,prov:[]});
 async function enrich(x,kind,c){await sleep(350); // ~3 req/s keeps well under TMDB's rate limit
- const[d,v,w]=await Promise.all([tmdb(`/${kind}/${x.id}`),tmdb(`/${kind}/${x.id}/videos`),tmdb(`/${kind}/${x.id}/watch/providers`)]),reg=(w.results||{})[REGION]||{},tr=(v.results||[]).find(y=>y.site==="YouTube"&&y.type==="Trailer"&&y.official)||(v.results||[]).find(y=>y.site==="YouTube"&&y.type==="Trailer");
- return{id:x.id,t:d.title||d.name,c,g:(d.genres||[]).map(g=>g.name).join(" · "),d:(d.overview||"").slice(0,240),poster:d.poster_path&&IMG+"w342"+d.poster_path,backdrop:d.backdrop_path&&IMG+"w780"+d.backdrop_path,rel:d.release_date||d.first_air_date||"",langs:(d.spoken_languages||[]).map(l=>l.english_name),trailer:tr&&tr.key,prov:(reg.flatrate||[]).map(p=>({n:p.provider_name,link:reg.link}))}}
-async function refreshCatalog(){try{const anime=(await tmdb("/discover/tv?with_genres=16&with_original_language=ja&sort_by=popularity.desc")).results.slice(0,8),mv=(await tmdb("/trending/movie/week")).results.slice(0,8),tv=(await tmdb("/trending/tv/week")).results.filter(x=>!(x.genre_ids||[]).includes(16)).slice(0,8),up=(await tmdb("/movie/upcoming")).results.slice(0,8),items=[],upcoming=[];
- for(const x of anime)items.push(await enrich(x,"tv","anime"));for(const x of mv)items.push(await enrich(x,"movie","movies"));for(const x of tv)items.push(await enrich(x,"tv","series"));for(const x of up)upcoming.push(await enrich(x,"movie","movies"));cat.items=items;cat.upcoming=upcoming;cat.ts=Date.now()}catch(e){console.error("catalog refresh failed",e)}}
-if(process.env.TMDB_KEY){refreshCatalog();setInterval(refreshCatalog,6*36e5)} // scheduled update every 6 hours
-app.get("/api/catalog",(req,res)=>{res.set("Access-Control-Allow-Origin",process.env.ORIGIN||"*");cat.items.length?res.json(cat):res.status(503).json({error:"Catalog not ready"})});
+ const base=lite(x,c);let d;try{d=await tmdb(`/${kind}/${x.id}`)}catch(e){console.error("catalog detail failed",kind,x.id,e.message||e);return base} // keep the list-level title and poster
+ const opt=async p=>{try{return await tmdb(p)}catch(e){console.error("catalog optional call failed",p,e.message||e);return{}}};
+ const[v,w]=await Promise.all([opt(`/${kind}/${x.id}/videos`),opt(`/${kind}/${x.id}/watch/providers`)]),reg=(w.results||{})[REGION]||{},yt=(v.results||[]).filter(y=>y.site==="YouTube"&&y.type==="Trailer"),tr=yt.find(y=>y.official)||yt[0];
+ return{id:x.id,t:d.title||d.name||base.t,c,g:(d.genres||[]).map(g=>g.name).join(" · "),d:(d.overview||x.overview||"").slice(0,240),poster:d.poster_path?IMG+"w342"+d.poster_path:base.poster,backdrop:d.backdrop_path?IMG+"w780"+d.backdrop_path:base.backdrop,rel:d.release_date||d.first_air_date||"",langs:(d.spoken_languages||[]).map(l=>l.english_name),trailer:tr&&tr.key,prov:(reg.flatrate||[]).map(p=>({n:p.provider_name,link:reg.link}))}}
+let refreshing=false;
+async function refreshCatalog(){if(refreshing)return;refreshing=true;try{
+ const list=async(p,n,f)=>{try{const r=(await tmdb(p)).results||[];return(f?r.filter(f):r).slice(0,n)}catch(e){console.error("catalog list failed",p,e.message||e);return[]}},
+ one=async(x,kind,c)=>{try{return await enrich(x,kind,c)}catch(e){console.error("catalog item failed",kind,x&&x.id,e.message||e);return null}},
+ anime=await list("/discover/tv?with_genres=16&with_original_language=ja&sort_by=popularity.desc",8),mv=await list("/trending/movie/week",8),tv=await list("/trending/tv/week",8,x=>!(x.genre_ids||[]).includes(16)),up=await list("/movie/upcoming",8),items=[],upcoming=[];
+ for(const x of anime)items.push(await one(x,"tv","anime"));for(const x of mv)items.push(await one(x,"movie","movies"));for(const x of tv)items.push(await one(x,"tv","series"));for(const x of up)upcoming.push(await one(x,"movie","movies"));
+ const okI=items.filter(Boolean),okU=upcoming.filter(Boolean);
+ if(okI.length){cat.items=okI;cat.upcoming=okU;cat.ts=Date.now()}else console.error("catalog refresh produced no items; keeping previous data")
+}catch(e){console.error("catalog refresh failed",e)}finally{refreshing=false}}
+// first build runs now; refresh every 6 hours, or retry after 60 seconds while the catalog is still empty
+if(tkey()){const run=async()=>{await refreshCatalog();setTimeout(run,cat.items.length?6*36e5:6e4)};run()}
+app.get("/api/catalog",(req,res)=>{res.set("Access-Control-Allow-Origin",process.env.ORIGIN||"*");
+ if(!tkey())return res.status(501).json({error:"Catalog disabled: TMDB_KEY is not set on the server"});
+ if(!cat.items.length){res.set("Retry-After","5");return res.status(503).json({error:"Catalog not ready",retry:true})}
+ res.set("Cache-Control","public, max-age=300");res.json(cat)});
 srv.listen(process.env.PORT||3000);
